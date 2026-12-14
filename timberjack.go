@@ -192,8 +192,13 @@ type Logger struct {
 	mu sync.Mutex // ensures atomic writes and rotations
 
 	// For mill goroutine (backups, compression cleanup)
-	millCh    chan bool // channel to signal the mill goroutine
-	startMill sync.Once // ensures mill goroutine is started only once
+	millCh    chan bool     // channel to signal the mill goroutine
+	startMill sync.Once     // ensures mill goroutine is started only once
+	millMu    sync.Mutex    // one mill pass at a time lists, removes and compresses backups
+	closeDone chan struct{} // closed when the first Close returns; later calls wait for it
+
+	// compressHook, when set (tests only), replaces compressLogFile.
+	compressHook func(src, dst string) error
 
 	// For scheduled rotation goroutine (RotateAt)
 	startScheduledRotationOnce sync.Once      // ensures scheduled rotation goroutine is started only once
@@ -528,15 +533,27 @@ func (l *Logger) runScheduledRotations() {
 
 // Close implements io.Closer, and closes the current logfile.
 // It also signals any running goroutines (like scheduled rotation or mill) to stop.
+// With RotateOnClose, Close then runs a final mill pass, including Callback,
+// without holding the logger's lock: a Callback may write to the logger (a
+// write after Close opens the file once). The final pass waits for a running
+// background pass to finish compressing, but not for its Callback. A Close
+// that finds the logger already closing waits for the first one to return.
 func (l *Logger) Close() error {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 
 	if atomic.LoadUint32(&l.isClosed) == 1 {
+		done := l.closeDone
+		l.mu.Unlock()
+		if done != nil {
+			<-done
+		}
 		return nil // Already closed
 	}
 
 	atomic.StoreUint32(&l.isClosed, 1)
+	done := make(chan struct{})
+	l.closeDone = done
+	defer close(done)
 
 	// Stop and wait for the scheduled rotation goroutine
 	if l.scheduledRotationQuitCh != nil {
@@ -562,7 +579,10 @@ func (l *Logger) Close() error {
 				err = err1
 			}
 		}
+	}
+	l.mu.Unlock()
 
+	if l.RotateOnClose {
 		// force a rotate to happen at the end of close
 		if err1 := l.millRunOnce(); err1 != nil {
 			fmt.Fprintf(os.Stderr, "timberjack: [%s] failed to mill: %v",
@@ -801,13 +821,46 @@ func (l *Logger) filename() string {
 // If compression is enabled, uncompressed backups are compressed using gzip.
 // Old backup files are deleted to enforce MaxBackups and MaxAge limits.
 func (l *Logger) millRunOnce() error {
-	if l.MaxBackups == 0 && l.MaxAge == 0 && l.effectiveCompression() == "none" {
-		return nil // Nothing to do if all cleanup options are disabled.
-	}
+	return l.millRunOnceFrom(false)
+}
 
-	files, err := l.oldLogFiles() // Gets LogInfo structs, sorted newest first by timestamp
+func (l *Logger) millRunOnceFrom(background bool) error {
+	filesForCallback, err := l.millBackups(background)
 	if err != nil {
 		return err
+	}
+	// The Callback (which may be slow, e.g. an upload) runs outside millMu,
+	// so a Close's final pass doesn't wait for a background pass's Callback.
+	if l.Callback != nil && len(filesForCallback) != 0 {
+		l.Callback(l.dir(), filesForCallback)
+	}
+	return nil
+}
+
+// millBackups removes and compresses backups and returns the files to report
+// to Callback. It holds millMu, so a background pass and Close's final pass
+// never process the same backups at the same time.
+func (l *Logger) millBackups(background bool) ([]string, error) {
+	l.millMu.Lock()
+	defer l.millMu.Unlock()
+
+	if l.MaxBackups == 0 && l.MaxAge == 0 && l.effectiveCompression() == "none" {
+		return nil, nil // Nothing to do if all cleanup options are disabled.
+	}
+
+	// openNew may set BackupTimeFormat under l.mu; read it once under l.mu.
+	// millRunOnce never runs with l.mu held (Close releases it first).
+	l.mu.Lock()
+	layout := l.BackupTimeFormat
+	l.mu.Unlock()
+	// A background pass that waited on l.mu behind Close leaves the files to Close's final pass.
+	if background && l.RotateOnClose && atomic.LoadUint32(&l.isClosed) == 1 {
+		return nil, nil
+	}
+
+	files, err := l.oldLogFilesWithLayout(layout) // Gets LogInfo structs, sorted newest first by timestamp
+	if err != nil {
+		return nil, err
 	}
 
 	// cleanup all the zero size log files, this is to prevent a newer zero size file to close an older
@@ -931,10 +984,14 @@ func (l *Logger) millRunOnce() error {
 
 	// Execute compressions
 	suffix := l.compressedSuffix()
+	compress := compressLogFile
+	if l.compressHook != nil {
+		compress = l.compressHook
+	}
 	for _, f := range filesToCompress {
 		fn := filepath.Join(l.dir(), f.Name())
 		fileForCB := f.Name()
-		if errCompress := compressLogFile(fn, fn+suffix); errCompress != nil {
+		if errCompress := compress(fn, fn+suffix); errCompress != nil {
 			fmt.Fprintf(os.Stderr, "timberjack: [%s] failed to compress log file %s: %v\n", l.Filename, f.Name(), errCompress)
 		} else {
 			fileForCB = f.Name() + suffix
@@ -942,18 +999,21 @@ func (l *Logger) millRunOnce() error {
 		filesForCallback = append(filesForCallback, fileForCB)
 	}
 
-	if l.Callback != nil && len(filesForCallback) != 0 {
-		l.Callback(l.dir(), filesForCallback)
-	}
-
-	return nil
+	return filesForCallback, nil
 }
 
-// millRun runs in a goroutine to manage post-rotation compression and removal
-// of old log files. It listens on millCh for signals to run millRunOnce.
-func (l *Logger) millRun() {
-	for range l.millCh { // Loop terminates when millCh is closed
-		_ = l.millRunOnce()
+// millRunOn runs in a goroutine to manage post-rotation compression and
+// removal of old log files: one millRunOnce per signal on ch, until ch is
+// closed. With RotateOnClose, Close runs its own final pass, so a pass still
+// queued at Close is skipped; without it, the queued pass still runs
+// (serialized with any other pass by millMu). It takes ch rather than reading
+// l.millCh, which Close sets to nil.
+func (l *Logger) millRunOn(ch <-chan bool) {
+	for range ch {
+		if l.RotateOnClose && atomic.LoadUint32(&l.isClosed) == 1 {
+			return
+		}
+		_ = l.millRunOnceFrom(true)
 	}
 }
 
@@ -964,8 +1024,9 @@ func (l *Logger) mill() {
 		return // Don't run if logger is closed
 	}
 	l.startMill.Do(func() {
-		l.millCh = make(chan bool, 1) // Buffered channel of 1
-		go l.millRun()
+		ch := make(chan bool, 1) // Buffered channel of 1
+		l.millCh = ch
+		go l.millRunOn(ch)
 	})
 	select {
 	case l.millCh <- true: // Send signal to run millRunOnce
@@ -976,6 +1037,12 @@ func (l *Logger) mill() {
 // oldLogFiles returns the list of backup log files stored in the same
 // directory as the current log file, sorted by their embedded timestamp (newest first).
 func (l *Logger) oldLogFiles() ([]logInfo, error) {
+	return l.oldLogFilesWithLayout(l.BackupTimeFormat)
+}
+
+// oldLogFilesWithLayout is oldLogFiles with the BackupTimeFormat to parse
+// backup names with, so the mill can pass a copy read under l.mu.
+func (l *Logger) oldLogFilesWithLayout(layout string) ([]logInfo, error) {
 	entries, err := os.ReadDir(l.dir()) // ReadDir is generally preferred over ReadFile for directory listings
 	if err != nil {
 		return nil, fmt.Errorf("can't read log file directory: %s", err)
@@ -996,17 +1063,17 @@ func (l *Logger) oldLogFiles() ([]logInfo, error) {
 		}
 
 		// Attempt to parse timestamp from filename (e.g., from "filename-timestamp-reason.log")
-		if t, errTime := l.timeFromName(name, prefix, ext); errTime == nil {
+		if t, errTime := l.timeFromNameWithLayout(name, prefix, ext, layout); errTime == nil {
 			logFiles = append(logFiles, logInfo{t, info})
 			continue
 		}
 		// Attempt to parse timestamp from compressed gzip filename (e.g., from "filename-timestamp-reason.log.gz")
-		if t, errTime := l.timeFromName(name, prefix, ext+compressSuffix); errTime == nil {
+		if t, errTime := l.timeFromNameWithLayout(name, prefix, ext+compressSuffix, layout); errTime == nil {
 			logFiles = append(logFiles, logInfo{t, info})
 			continue
 		}
 		// Attempt to parse timestamp from compressed zstd filename (e.g., from "filename-timestamp-reason.log.zst")
-		if t, errTime := l.timeFromName(name, prefix, ext+zstdSuffix); errTime == nil {
+		if t, errTime := l.timeFromNameWithLayout(name, prefix, ext+zstdSuffix, layout); errTime == nil {
 			logFiles = append(logFiles, logInfo{t, info})
 			continue
 		}
@@ -1020,7 +1087,11 @@ func (l *Logger) oldLogFiles() ([]logInfo, error) {
 // timeFromName extracts the formatted timestamp from the backup filename.
 // It expects filenames like "prefix-YYYY-MM-DDTHH-MM-SS.mmm-reason.ext" or "prefix.ext-YYYY-MM-DDTHH-MM-SS.mmm-reason[.gz]"
 func (l *Logger) timeFromName(filename, prefix, ext string) (time.Time, error) {
-	layout := l.BackupTimeFormat
+	return l.timeFromNameWithLayout(filename, prefix, ext, l.BackupTimeFormat)
+}
+
+// timeFromNameWithLayout is timeFromName with the BackupTimeFormat to use.
+func (l *Logger) timeFromNameWithLayout(filename, prefix, ext, layout string) (time.Time, error) {
 	if layout == "" {
 		layout = backupTimeFormat
 	}
