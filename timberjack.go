@@ -197,6 +197,9 @@ type Logger struct {
 	millMu    sync.Mutex    // one mill pass at a time lists, removes and compresses backups
 	closeDone chan struct{} // closed when the first Close returns; later calls wait for it
 
+	// compressHook, when set (tests only), replaces compressLogFile.
+	compressHook func(src, dst string) error
+
 	// For scheduled rotation goroutine (RotateAt)
 	startScheduledRotationOnce sync.Once      // ensures scheduled rotation goroutine is started only once
 	scheduledRotationQuitCh    chan struct{}  // channel to signal the scheduled rotation goroutine to stop
@@ -224,9 +227,6 @@ var (
 	osRename = os.Rename
 
 	osRemove = os.Remove
-
-	// compressLogFileFunc exists so tests can observe compression.
-	compressLogFileFunc = compressLogFile
 
 	// empty BackupTimeFormatField
 	ErrEmptyBackupTimeFormatField = errors.New("empty backupformat field")
@@ -976,10 +976,14 @@ func (l *Logger) millBackups() ([]string, error) {
 
 	// Execute compressions
 	suffix := l.compressedSuffix()
+	compress := compressLogFile
+	if l.compressHook != nil {
+		compress = l.compressHook
+	}
 	for _, f := range filesToCompress {
 		fn := filepath.Join(l.dir(), f.Name())
 		fileForCB := f.Name()
-		if errCompress := compressLogFileFunc(fn, fn+suffix); errCompress != nil {
+		if errCompress := compress(fn, fn+suffix); errCompress != nil {
 			fmt.Fprintf(os.Stderr, "timberjack: [%s] failed to compress log file %s: %v\n", l.Filename, f.Name(), errCompress)
 		} else {
 			fileForCB = f.Name() + suffix
@@ -992,11 +996,13 @@ func (l *Logger) millBackups() ([]string, error) {
 
 // millRunOn runs in a goroutine to manage post-rotation compression and
 // removal of old log files: one millRunOnce per signal on ch, until ch is
-// closed or the logger is closed (Close runs its own final pass). It takes ch
-// rather than reading l.millCh, which Close sets to nil.
+// closed. With RotateOnClose, Close runs its own final pass, so a pass still
+// queued at Close is skipped; without it, the queued pass still runs
+// (serialized with any other pass by millMu). It takes ch rather than reading
+// l.millCh, which Close sets to nil.
 func (l *Logger) millRunOn(ch <-chan bool) {
 	for range ch {
-		if atomic.LoadUint32(&l.isClosed) == 1 {
+		if l.RotateOnClose && atomic.LoadUint32(&l.isClosed) == 1 {
 			return
 		}
 		_ = l.millRunOnce()

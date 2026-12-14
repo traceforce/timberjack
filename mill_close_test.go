@@ -23,39 +23,102 @@ func newMillTestLogger(t *testing.T) *Logger {
 }
 
 // A rotation's background mill pass and Close's final pass must not compress
-// at the same time: both would compress the same backup.
+// at the same time: both would compress the same backup. The background
+// compression is held until Close has had time to reach its own pass.
 func TestCloseFinalPassDoesNotOverlapBackgroundCompression(t *testing.T) {
+	l := newMillTestLogger(t)
 	var inFlight, maxInFlight atomic.Int32
-	orig := compressLogFileFunc
-	t.Cleanup(func() { compressLogFileFunc = orig })
-	compressLogFileFunc = func(src, dst string) error {
+	started := make(chan struct{}, 8)
+	release := make(chan struct{})
+	l.compressHook = func(src, dst string) error {
 		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
 		for {
 			m := maxInFlight.Load()
 			if n <= m || maxInFlight.CompareAndSwap(m, n) {
 				break
 			}
 		}
-		time.Sleep(50 * time.Millisecond)
-		defer inFlight.Add(-1)
-		return orig(src, dst)
+		started <- struct{}{}
+		<-release
+		return compressLogFile(src, dst)
 	}
 
-	l := newMillTestLogger(t)
 	if _, err := l.Write([]byte("before rotate\n")); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.Rotate(); err != nil { // starts the background mill
 		t.Fatal(err)
 	}
+	select {
+	case <-started: // background pass is inside a compression
+	case <-time.After(5 * time.Second):
+		t.Fatal("background compression never started")
+	}
 	if _, err := l.Write([]byte("after rotate\n")); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Close(); err != nil { // RotateOnClose: Close's own pass
+	closed := make(chan error, 1)
+	go func() { closed <- l.Close() }() // RotateOnClose: Close's own pass
+	select {
+	case <-started: // a second compression started while the first is held
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	if err := <-closed; err != nil {
 		t.Fatal(err)
 	}
 	if got := maxInFlight.Load(); got > 1 {
 		t.Fatalf("%d compressions ran at once, want 1", got)
+	}
+}
+
+// Without RotateOnClose, Close runs no final pass, so a mill pass still queued
+// when Close is called must run: otherwise its backup is never compressed or
+// reported to Callback.
+func TestCloseKeepsQueuedPassWithoutRotateOnClose(t *testing.T) {
+	l := newMillTestLogger(t)
+	l.RotateOnClose = false
+	var calls atomic.Int32
+	firstIn := make(chan struct{})
+	release := make(chan struct{})
+	l.Callback = func(string, []string) {
+		if calls.Add(1) == 1 {
+			close(firstIn)
+			<-release
+		}
+	}
+	if _, err := l.Write([]byte("a\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Rotate(); err != nil { // backup A, pass 1
+		t.Fatal(err)
+	}
+	<-firstIn
+	if _, err := l.Write([]byte("b\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Rotate(); err != nil { // backup B, pass 2 queued
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for calls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := calls.Load(); got < 2 {
+		t.Fatalf("Callback ran %d times, want 2: the queued pass was dropped", got)
+	}
+	raw, err := filepath.Glob(filepath.Join(filepath.Dir(l.Filename), "mill-*.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 0 {
+		t.Fatalf("uncompressed backups left: %v", raw)
 	}
 }
 
