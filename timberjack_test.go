@@ -2401,8 +2401,9 @@ func TestLoggerClose_ClosesMillChannel(t *testing.T) {
 	}
 
 	// Set startMill to run millRun (to simulate actual usage)
+	ch := logger.millCh
 	logger.startMill.Do(func() {
-		go logger.millRun()
+		go logger.millRunOn(ch)
 	})
 
 	// Close should close millCh

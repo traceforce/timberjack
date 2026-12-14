@@ -192,8 +192,10 @@ type Logger struct {
 	mu sync.Mutex // ensures atomic writes and rotations
 
 	// For mill goroutine (backups, compression cleanup)
-	millCh    chan bool // channel to signal the mill goroutine
-	startMill sync.Once // ensures mill goroutine is started only once
+	millCh    chan bool      // channel to signal the mill goroutine
+	startMill sync.Once      // ensures mill goroutine is started only once
+	millWg    sync.WaitGroup // waits for the mill goroutine to exit
+	millMu    sync.Mutex     // one mill pass at a time (background and Close's)
 
 	// For scheduled rotation goroutine (RotateAt)
 	startScheduledRotationOnce sync.Once      // ensures scheduled rotation goroutine is started only once
@@ -530,9 +532,9 @@ func (l *Logger) runScheduledRotations() {
 // It also signals any running goroutines (like scheduled rotation or mill) to stop.
 func (l *Logger) Close() error {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 
 	if atomic.LoadUint32(&l.isClosed) == 1 {
+		l.mu.Unlock()
 		return nil // Already closed
 	}
 
@@ -562,7 +564,17 @@ func (l *Logger) Close() error {
 				err = err1
 			}
 		}
+	}
 
+	// The rest runs without l.mu: a Callback that writes to this logger (a
+	// write after Close opens the file once) must not deadlock on it.
+	l.mu.Unlock()
+
+	// Wait for a background mill pass to finish, so it and the final pass
+	// below don't process the same backups and none runs after Close returns.
+	l.millWg.Wait()
+
+	if l.RotateOnClose {
 		// force a rotate to happen at the end of close
 		if err1 := l.millRunOnce(); err1 != nil {
 			fmt.Fprintf(os.Stderr, "timberjack: [%s] failed to mill: %v",
@@ -801,11 +813,17 @@ func (l *Logger) filename() string {
 // If compression is enabled, uncompressed backups are compressed using gzip.
 // Old backup files are deleted to enforce MaxBackups and MaxAge limits.
 func (l *Logger) millRunOnce() error {
+	l.millMu.Lock()
+	defer l.millMu.Unlock()
 	if l.MaxBackups == 0 && l.MaxAge == 0 && l.effectiveCompression() == "none" {
 		return nil // Nothing to do if all cleanup options are disabled.
 	}
 
+	// oldLogFiles reads BackupTimeFormat, which openNew may set under l.mu.
+	// millRunOnce never runs with l.mu held (Close releases it first).
+	l.mu.Lock()
 	files, err := l.oldLogFiles() // Gets LogInfo structs, sorted newest first by timestamp
+	l.mu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -952,7 +970,13 @@ func (l *Logger) millRunOnce() error {
 // millRun runs in a goroutine to manage post-rotation compression and removal
 // of old log files. It listens on millCh for signals to run millRunOnce.
 func (l *Logger) millRun() {
-	for range l.millCh { // Loop terminates when millCh is closed
+	l.millRunOn(l.millCh)
+}
+
+// millRunOn runs millRunOnce for each signal on ch until ch is closed. It
+// takes the channel rather than reading l.millCh, which Close sets to nil.
+func (l *Logger) millRunOn(ch <-chan bool) {
+	for range ch {
 		_ = l.millRunOnce()
 	}
 }
@@ -964,8 +988,13 @@ func (l *Logger) mill() {
 		return // Don't run if logger is closed
 	}
 	l.startMill.Do(func() {
-		l.millCh = make(chan bool, 1) // Buffered channel of 1
-		go l.millRun()
+		ch := make(chan bool, 1) // Buffered channel of 1
+		l.millCh = ch
+		l.millWg.Add(1)
+		go func() {
+			defer l.millWg.Done()
+			l.millRunOn(ch)
+		}()
 	})
 	select {
 	case l.millCh <- true: // Send signal to run millRunOnce
