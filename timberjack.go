@@ -821,7 +821,11 @@ func (l *Logger) filename() string {
 // If compression is enabled, uncompressed backups are compressed using gzip.
 // Old backup files are deleted to enforce MaxBackups and MaxAge limits.
 func (l *Logger) millRunOnce() error {
-	filesForCallback, err := l.millBackups()
+	return l.millRunOnceFrom(false)
+}
+
+func (l *Logger) millRunOnceFrom(background bool) error {
+	filesForCallback, err := l.millBackups(background)
 	if err != nil {
 		return err
 	}
@@ -836,7 +840,7 @@ func (l *Logger) millRunOnce() error {
 // millBackups removes and compresses backups and returns the files to report
 // to Callback. It holds millMu, so a background pass and Close's final pass
 // never process the same backups at the same time.
-func (l *Logger) millBackups() ([]string, error) {
+func (l *Logger) millBackups(background bool) ([]string, error) {
 	l.millMu.Lock()
 	defer l.millMu.Unlock()
 
@@ -849,6 +853,10 @@ func (l *Logger) millBackups() ([]string, error) {
 	l.mu.Lock()
 	layout := l.BackupTimeFormat
 	l.mu.Unlock()
+	// A background pass that waited on l.mu behind Close leaves the files to Close's final pass.
+	if background && l.RotateOnClose && atomic.LoadUint32(&l.isClosed) == 1 {
+		return nil, nil
+	}
 
 	files, err := l.oldLogFilesWithLayout(layout) // Gets LogInfo structs, sorted newest first by timestamp
 	if err != nil {
@@ -1005,7 +1013,7 @@ func (l *Logger) millRunOn(ch <-chan bool) {
 		if l.RotateOnClose && atomic.LoadUint32(&l.isClosed) == 1 {
 			return
 		}
-		_ = l.millRunOnce()
+		_ = l.millRunOnceFrom(true)
 	}
 }
 

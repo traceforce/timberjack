@@ -3,6 +3,7 @@ package timberjack
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -230,5 +231,60 @@ func TestSecondCloseWaitsForFirst(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the second Close never returned")
+	}
+}
+
+// A background pass that started just before Close and waits on l.mu while
+// Close renames the active file must leave the closing backup to Close's final
+// pass: otherwise both passes report it to Callback (a duplicate upload).
+func TestBackgroundPassBlockedByCloseSkipsClosingBackup(t *testing.T) {
+	l := newMillTestLogger(t)
+	if err := os.WriteFile(l.Filename, []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	reports := map[string]int{}
+	l.Callback = func(_ string, files []string) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, f := range files {
+			reports[filepath.Base(f)]++
+		}
+	}
+	bgDone := make(chan struct{})
+	origRename := osRename
+	t.Cleanup(func() { osRename = origRename })
+	osRename = func(oldname, newname string) error {
+		if strings.Contains(newname, "-closing") {
+			// Close holds l.mu here. Once the background pass holds millMu,
+			// it can only be waiting on l.mu.
+			go func() {
+				defer close(bgDone)
+				_ = l.millRunOnceFrom(true)
+			}()
+			for l.millMu.TryLock() {
+				l.millMu.Unlock()
+				runtime.Gosched()
+			}
+		}
+		return origRename(oldname, newname)
+	}
+
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	<-bgDone
+
+	closing := 0
+	for name, n := range reports {
+		if n > 1 {
+			t.Errorf("%s reported to Callback %d times, want 1", name, n)
+		}
+		if strings.Contains(name, "-closing") {
+			closing++
+		}
+	}
+	if closing != 1 {
+		t.Fatalf("closing backup reported %d times, want 1: %v", closing, reports)
 	}
 }
