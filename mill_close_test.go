@@ -3,30 +3,32 @@ package timberjack
 import (
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// newMillTestLogger returns a gzip-compressing logger in a temp dir whose
-// Callback runs cb for every mill pass that has files to report.
-func newMillTestLogger(t *testing.T, cb func(l *Logger)) *Logger {
+// newMillTestLogger returns a gzip-compressing logger with RotateOnClose in a
+// temp dir.
+func newMillTestLogger(t *testing.T) *Logger {
 	t.Helper()
-	l := &Logger{
+	return &Logger{
 		Filename:      filepath.Join(t.TempDir(), "mill.log"),
 		MaxBackups:    10,
 		Compression:   "gzip",
 		RotateOnClose: true,
 	}
-	l.Callback = func(string, []string) { cb(l) }
-	return l
 }
 
-// A rotation's background mill pass and Close's final pass must not run at
-// the same time: both would compress the same backup.
-func TestCloseDoesNotOverlapBackgroundMill(t *testing.T) {
+// A rotation's background mill pass and Close's final pass must not compress
+// at the same time: both would compress the same backup.
+func TestCloseFinalPassDoesNotOverlapBackgroundCompression(t *testing.T) {
 	var inFlight, maxInFlight atomic.Int32
-	l := newMillTestLogger(t, func(*Logger) {
+	orig := compressLogFileFunc
+	t.Cleanup(func() { compressLogFileFunc = orig })
+	compressLogFileFunc = func(src, dst string) error {
 		n := inFlight.Add(1)
 		for {
 			m := maxInFlight.Load()
@@ -35,8 +37,11 @@ func TestCloseDoesNotOverlapBackgroundMill(t *testing.T) {
 			}
 		}
 		time.Sleep(50 * time.Millisecond)
-		inFlight.Add(-1)
-	})
+		defer inFlight.Add(-1)
+		return orig(src, dst)
+	}
+
+	l := newMillTestLogger(t)
 	if _, err := l.Write([]byte("before rotate\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -46,43 +51,60 @@ func TestCloseDoesNotOverlapBackgroundMill(t *testing.T) {
 	if _, err := l.Write([]byte("after rotate\n")); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Close(); err != nil { // RotateOnClose: Close's own mill pass
+	if err := l.Close(); err != nil { // RotateOnClose: Close's own pass
 		t.Fatal(err)
 	}
 	if got := maxInFlight.Load(); got > 1 {
-		t.Fatalf("%d mill passes ran at once, want 1", got)
+		t.Fatalf("%d compressions ran at once, want 1", got)
 	}
 }
 
-// After Close returns, no mill pass is still running in the background.
-func TestCloseWaitsForBackgroundMill(t *testing.T) {
-	var running atomic.Bool
-	l := newMillTestLogger(t, func(*Logger) {
-		running.Store(true)
-		time.Sleep(100 * time.Millisecond)
-		running.Store(false)
-	})
+// Close's final pass waits for a background pass to finish compressing, but
+// not for its Callback (which may be a slow upload): Close must not take
+// longer because of it.
+func TestCloseDoesNotWaitForBackgroundCallback(t *testing.T) {
+	l := newMillTestLogger(t)
+	var calls atomic.Int32
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	l.Callback = func(string, []string) {
+		if calls.Add(1) == 1 { // the background pass's Callback
+			<-release
+		}
+	}
 	if _, err := l.Write([]byte("x\n")); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.Rotate(); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(10 * time.Millisecond) // let the background pass start
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
+	deadline := time.Now().Add(5 * time.Second)
+	for calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
 	}
-	if running.Load() {
-		t.Fatal("a mill pass was still running after Close returned")
+	if calls.Load() == 0 {
+		t.Fatal("the background mill pass never reached its Callback")
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- l.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close waited for the background pass's Callback")
 	}
 }
 
-// A Callback that logs to the same logger (e.g. an upload that reports an
-// error) must not deadlock Close's final mill pass.
+// A Callback that writes to the same logger (e.g. to report an upload
+// error) must not deadlock Close's final pass, and its write must land.
 func TestCloseCallbackWritingToLoggerDoesNotDeadlock(t *testing.T) {
-	l := newMillTestLogger(t, func(l *Logger) {
+	l := newMillTestLogger(t)
+	l.Callback = func(string, []string) {
 		_, _ = l.Write([]byte("from callback\n"))
-	})
+	}
 	if _, err := l.Write([]byte("x\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +118,54 @@ func TestCloseCallbackWritingToLoggerDoesNotDeadlock(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close deadlocked: its mill pass's Callback wrote to the logger")
 	}
-	if _, err := os.Stat(l.Filename); err != nil && !os.IsNotExist(err) {
+	b, err := os.ReadFile(l.Filename)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "from callback") {
+		t.Fatalf("the Callback's write is missing from %s: %q", l.Filename, b)
+	}
+}
+
+// A second Close while the first is still in its final pass returns only
+// after the first one, so "Close returned" still means the logger is done.
+func TestSecondCloseWaitsForFirst(t *testing.T) {
+	l := newMillTestLogger(t)
+	inCallback := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	l.Callback = func(string, []string) {
+		once.Do(func() { close(inCallback) })
+		<-release
+	}
+	if _, err := l.Write([]byte("x\n")); err != nil {
+		t.Fatal(err)
+	}
+	first := make(chan error, 1)
+	go func() { first <- l.Close() }()
+	select {
+	case <-inCallback:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the final pass never reached its Callback")
+	}
+
+	second := make(chan error, 1)
+	go func() { second <- l.Close() }()
+	select {
+	case <-second:
+		t.Fatal("the second Close returned while the first was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-second:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second Close never returned")
 	}
 }

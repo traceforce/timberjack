@@ -1914,8 +1914,8 @@ func TestMillRun_TriggersMillRunOnce_Effect(t *testing.T) {
 		millCh:   make(chan bool),
 	}
 
-	// Start millRun in background
-	go l.millRun()
+	// Start the mill goroutine in background
+	go l.millRunOn(l.millCh)
 
 	// Trigger it
 	l.millCh <- true
@@ -2400,10 +2400,14 @@ func TestLoggerClose_ClosesMillChannel(t *testing.T) {
 		millCh:   make(chan bool, 1),
 	}
 
-	// Set startMill to run millRun (to simulate actual usage)
+	// Start the mill goroutine (to simulate actual usage)
 	ch := logger.millCh
+	exited := make(chan struct{})
 	logger.startMill.Do(func() {
-		go logger.millRunOn(ch)
+		go func() {
+			defer close(exited)
+			logger.millRunOn(ch)
+		}()
 	})
 
 	// Close should close millCh
@@ -2412,17 +2416,19 @@ func TestLoggerClose_ClosesMillChannel(t *testing.T) {
 		t.Fatalf("Close() returned error: %v", err)
 	}
 
-	// Wait a bit to let millRun exit
-	time.Sleep(100 * time.Millisecond)
-
-	// Test that millCh is closed
+	// The channel is closed, so the mill goroutine exits.
 	select {
-	case _, ok := <-logger.millCh:
+	case _, ok := <-ch:
 		if ok {
 			t.Fatal("millCh should be closed but is still open")
 		}
-	default:
-		// if nothing is received, we assume it's closed and drained
+	case <-time.After(time.Second):
+		t.Fatal("millCh was not closed")
+	}
+	select {
+	case <-exited:
+	case <-time.After(time.Second):
+		t.Fatal("the mill goroutine did not exit after Close")
 	}
 }
 
